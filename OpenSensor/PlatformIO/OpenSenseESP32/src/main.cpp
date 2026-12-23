@@ -1,573 +1,232 @@
-#ifndef USE_SCANNER
+// OpenSensor - the ESP32-C3 sensor node: GY-87 (acceleration, gyro, compass, pressure) and an L80 GPS.
+// The board's own little OLED (on a second I2C bus, pins 5/6) is not used.
+//
+// Command line, WiFi, web page and updates are the shared TOBE libraries (see ../../../../lib/README.md).
+// Type ? on the serial port for the commands. Holding the button for 10 s opens setup mode, as WEBMODE does.
+
 #include <Arduino.h>
-#include <WiFi.h>
-#include <PubSubClient.h>
-#include <Wire.h>
-#include <Adafruit_BMP085.h>
-#include <Adafruit_MPU6050.h>
-#include <Adafruit_Sensor.h>
-#include <QMC5883LCompass.h>
-#include <U8g2lib.h>
-
-
-#include <WebServer.h>
 #include <Preferences.h>
-#include "WebPageHandler.h"
+#include <WiFi.h>
+#include <Wire.h>
 
-/* WIFI Config/Web interface*/
-WiFiClient espClient;
-Preferences prefs;
-WebServer *server = nullptr;
-WebPageHandler *pageHandler = nullptr;
+#include <Tobe.h>
+#include <TobeCli.h>
+#include <TobeLog.h>
+#include <TobeOta.h>
+#include <TobeWeb.h>
+#include <TobeWifi.h>
 
-#define AP_NAME "openboatsense"
-#define AP_PASS "12345678"
-#define HOLD_TIME 10000 // 10 seconds hold to trigger
-#define BUTTON_PIN 10
+#include "mqtt_manager.h"
+#include "sensors.h"
+#include "signalk_manager.h"
+#include "web_config.h"
 
-const unsigned long CONFIG_PORTAL_TIMEOUT = 120000; // 2 minutes timeout
-volatile bool buttonPressed = false;
-static bool messageShown = false;
-unsigned long buttonPressStart = 0;
+constexpr const char *kNvsNamespace = "device_prefs";  // what this board has always used
+constexpr int kButtonPin = 10;
+constexpr int kSdaPin = 8, kSclPin = 9;
+constexpr uint32_t kButtonHoldMs = 10000;
+constexpr uint32_t kBootCheckDelayMs = 30000;
+constexpr uint32_t kRejoinMs = 120000;
 
-String name, password;
-bool configRunning = false;
+static bool s_stream = true;
+static uint32_t s_loopMs = 0;
 
-// Interrupt Service Routine (ISR)
-void IRAM_ATTR handleButtonInterrupt()
-{
-  if (!buttonPressed)
-  {
-    buttonPressed = true;
-    buttonPressStart = millis();
-  }
-}
-
-void runConfigPortal()
-{
-  configRunning = true;
-  // Reset WiFi modes
-  WiFi.disconnect(true);
-  delay(100);
-  WiFi.softAPdisconnect(true);
-  delay(100);
-  WiFi.mode(WIFI_OFF);
-  delay(100);
-  WiFi.mode(WIFI_AP);
-
-  // Start Access Point
-  WiFi.softAP(AP_NAME, AP_PASS);
-  Serial.println("AP Mode Started SSID: " + String(AP_NAME));
-  Serial.println("AP IP Address: " + WiFi.softAPIP().toString());
-
-  if (server)
-    delete server;
-  if (pageHandler)
-    delete pageHandler;
-
-  server = new WebServer(80);
-  pageHandler = new WebPageHandler(*server);
-  pageHandler->begin();
-
-  unsigned long startTime = millis();
-  while (millis() - startTime < CONFIG_PORTAL_TIMEOUT)
-  {
-    server->handleClient();
-    delay(1);
-
-    if (pageHandler->isConfigDone())
-    {
-      Serial.println("Configuration completed. Exiting portal.");
-      break;
+// Earlier firmware saved the network name as "device_name" and its password as "password". Move them to the names
+// TobeWifi reads, once, so a board keeps its WiFi across the update.
+static void migrateWifiSettings() {
+    Preferences prefs;
+    prefs.begin(kNvsNamespace, false);
+    if (!prefs.isKey("ssid") && prefs.isKey("device_name")) {
+        prefs.putString("ssid", prefs.getString("device_name"));
+        prefs.putString("pass", prefs.getString("password"));
+        prefs.remove("device_name");
+        prefs.remove("password");
+        tobe::logf("wifi: moved the saved network to the new settings names");
     }
-  }
-
-  server->stop();
-  WiFi.disconnect(true);
-  delay(100);
-  WiFi.softAPdisconnect(true);
-  delay(100);
-  WiFi.mode(WIFI_OFF);
-  delay(100);
-  Serial.println("Portal closed.");
-
-  // Read back the new data to verify
-  prefs.begin("device_prefs", true);
-  name = prefs.getString("device_name", "N/A");
-  password = prefs.getString("password", "N/A");
-  prefs.end();
-
-  Serial.println("NEW DATA SAVED:");
-  Serial.println("Device Name: " + name);
-  Serial.println("Password: " + password);
-  Serial.println("---------------------------");
-
-  configRunning = false;
+    prefs.end();
 }
 
-void CONFIG_setup()
-{
-  pinMode(BUTTON_PIN, INPUT);
-  // Attach interrupt to the button pin
-  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), handleButtonInterrupt, FALLING);
-
-  // Load existing data on startup
-  prefs.begin("device_prefs", true);
-  name = prefs.getString("device_name", "N/A");
-  password = prefs.getString("password", "N/A");
-
-  Serial.println("From Preferences:");
-  Serial.println("Device Name: " + name);
-  Serial.println("Password: " + password);
-  Serial.println("---------------------------");
-  delay(2000);
-
-  // If no data exists, force config mode
-  if (name == "N/A" || password == "N/A")
-  {
-    Serial.println("No valid config found. Launching config portal...");
-    runConfigPortal();
-  }
+static void cmdStream(const char *args) {
+    if (strcasecmp(args, "on") == 0) s_stream = true;
+    else if (strcasecmp(args, "off") == 0) s_stream = false;
+    tobe::console.printf("sensor stream is %s\n", s_stream ? "ON" : "OFF");
 }
 
-void CONFIG_loop()
-{
-  if (buttonPressed)
-  {
-    Serial.println("Button Pressed");
-    if (digitalRead(BUTTON_PIN) == LOW)
-    {
-      if (!messageShown)
-      {
-        Serial.println("Button pressed. Hold to confirm...");
-        messageShown = true;
-      }
+static void cmdScan(const char *) { Sensors::scanI2c(); }
 
-      if (millis() - buttonPressStart >= HOLD_TIME)
-      {
-        Serial.println("Button held for 10s — starting config portal...");
-        buttonPressed = false;
-        messageShown = false;
-        runConfigPortal();
-      }
+static const char *const kRateNames[MqttManager::RAW] = {"gps", "imu", "mag", "env", "device"};
+
+static void showMqtt() {
+    const MqttManager::Config &c = MqttManager::config();
+    if (c.host.isEmpty()) {
+        tobe::console.print("MQTT: no broker set. MQTT <host> [port] [base] sets one.\n");
+        return;
     }
-    else
-    {
-      // Button released early
-      buttonPressed = false;
-      messageShown = false;
-      Serial.println("Button Released");
+    tobe::console.printf("MQTT publishing %s: %s:%u, base \"%s\", %s\n", c.enabled ? "ON" : "OFF", c.host.c_str(),
+                         c.port, c.base.c_str(), MqttManager::isConnected() ? "connected" : "not connected");
+    tobe::console.print("  every (ms):");
+    for (int i = 0; i < MqttManager::RAW; i++)
+        tobe::console.printf(" %s %lu%s", kRateNames[i], (unsigned long)c.periodMs[i],
+                             c.has((MqttManager::Group)i) ? "" : " (off)");
+    tobe::console.print("\n");
+}
+
+static void cmdMqtt(const char *args) {
+    char host[64] = "", port[8] = "", base[64] = "";
+    if (sscanf(args, "%63s %7s %63s", host, port, base) >= 1) {
+        MqttManager::Config c = MqttManager::config();
+        if (strcasecmp(host, "on") == 0) {
+            c.enabled = true;
+        } else if (strcasecmp(host, "off") == 0) {
+            c.enabled = false;
+        } else {
+            c.host = host;
+            c.enabled = true;
+            if (port[0]) c.port = atoi(port);
+            if (base[0]) c.base = base;
+        }
+        MqttManager::save(c);
     }
-  }
+    showMqtt();
 }
 
-/* End Wifi Config Interface*/
-
-/* u8g setup*/
-#define OLED_RESET U8X8_PIN_NONE  // Reset pin
-#define OLED_SDA 5
-#define OLED_SCL 6
-
-// this one works, but slow.. real slow.. Doesnt seems to be able to use
-// a second i2c hardware port on a esp32
-U8G2_SSD1306_128X64_NONAME_F_SW_I2C u8g2(U8G2_R0, OLED_SCL, OLED_SDA, OLED_RESET);
-
-// nope
-// U8G2_SSD1306_128X64_VCOMH0_2_HW_I2C u8g2(U8G2_R0, OLED_RESET, OLED_SCL, OLED_SDA);
-
-// nope
-// U8G2_SSD1306_128X64_NONAME_F_2ND_HW_I2C u8g2(U8G2_R0, OLED_RESET);
-
-// nope
-// U8G2_SSD1306_128X64_NONAME_2_HW_I2C u8g2(U8G2_R0, OLED_RESET, OLED_SCL, OLED_SDA);
-
-// cant work with wire
-// U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, OLED_RESET, OLED_SCL, OLED_SDA);
-
-int width = 72;
-int height = 40;
-int xOffset = 30;  // = (132-w)/2
-int yOffset = 12;  // = (64-h)/2
-
-unsigned long c = 0, lastc = 0;
-int tc = 0;
-
-void handle_oled(int c) {
-  u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_7x13_tr);
-  u8g2.drawStr(xOffset + 0, yOffset + 10, "GPS!");
-  u8g2.drawStr(xOffset + 0, yOffset + 20, "GPS");
-  char buffer[20];
-  snprintf(buffer, sizeof(buffer), "N: %ds", c);
-  u8g2.drawStr(xOffset + 0, yOffset + 30, buffer);
-  u8g2.sendBuffer();
+static void cmdMqttAuth(const char *args) {
+    char user[64] = "", pass[64] = "";
+    sscanf(args, "%63s %63s", user, pass);
+    MqttManager::Config c = MqttManager::config();
+    c.user = user;
+    c.password = pass;
+    MqttManager::save(c);
 }
 
-
-void U8G2_setup(void) {
-  if(!u8g2.begin()) {
-    Serial.println("U8G2: FAILURE");
-  }
-  u8g2.setContrast(255);     // set contrast to maximum
-  u8g2.setBusClock(400000);  //400kHz I2C
-  c = micros();
-  lastc = micros();
-}
-
-void U8G2_loop(void) {
-  c = micros();
-  if( (c-lastc) > ((unsigned long)(5000000)) ) {
-    Serial.printf("HO, %u, %u, %u\n", lastc, c, c-lastc);
-    lastc = c;
-    tc++;
-    handle_oled(tc);
-  }
-}
-
-/* end u8g */
-
-/*
-WIFI
-*/
-void WIFI_setup()
-{
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(name, password);
-  Serial.println("");
-
-  // Wait for connection
-  while (WiFi.status() != WL_CONNECTED)
-  {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println("");
-  Serial.print("Connected to ");
-  Serial.println(name);
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());
-}
-
-/*
-End WiFi
-*/
-
-/*
-QMC5883 Code
-*/
-QMC5883LCompass compass;
-
-void QMC5883_setup(void)
-{
-  /* If an MPU6050 exists, turn off master mode */
-  Wire.beginTransmission(0x68); // MPU6050 address
-  Wire.write(0x6A);             // USER_CTRL
-  Wire.write(0x00);             // Disable master mode
-  Wire.endTransmission();
-  Wire.beginTransmission(0x68);
-  Wire.write(0x37); // INT_PIN_CFG
-  Wire.write(0x02); // Enable bypass
-  Wire.endTransmission();
-
-  compass.init();
-}
-
-void QMC5883_loop(void)
-{
-  int x, y, z;
-
-  // Read compass values
-  compass.read();
-
-  // Return XYZ readings
-  x = compass.getX();
-  y = compass.getY();
-  z = compass.getZ();
-
-  Serial.print("MAG:");
-  Serial.print(x);
-  Serial.print(",");
-  Serial.print(y);
-  Serial.print(",");
-  Serial.print(z);
-  Serial.println();
-}
-
-/*
-END of QMC5883 Code
-*/
-
-/*
-BMP 180 Code
-*/
-
-Adafruit_BMP085 bmp;
-bool bmpsetup = false;
-
-void BMP085_setup(void)
-{
-  if (!bmp.begin())
-  {
-    Serial.println("Could not find a valid BMP085 sensor, check wiring!");
-  }
-  else
-  {
-    bmpsetup = true;
-  }
-}
-
-void BMP085_loop(void)
-{
-  if (bmpsetup)
-  {
-    Serial.print("BMP:T:");
-    Serial.print(bmp.readTemperature());
-    Serial.print(",");
-
-    Serial.print("P:");
-    Serial.print(bmp.readPressure());
-    Serial.print(",");
-
-    Serial.print("A:");
-    Serial.print(bmp.readAltitude());
-    Serial.print(",");
-
-    Serial.print("PS:");
-    Serial.print(bmp.readSealevelPressure());
-    Serial.print(",");
-
-    Serial.print("AR:");
-    Serial.print(bmp.readAltitude(101500));
-
-    Serial.println();
-  }
-}
-
-/* END of bmp180 code*/
-
-/* MPU6050 Code*/
-Adafruit_MPU6050 mpu;
-bool MPU6050init = false;
-
-void MPU6050_setup(void)
-{
-  if (!mpu.begin())
-  {
-    Serial.println("Failed to find MPU6050 chip");
-  }
-  else
-  {
-    MPU6050init = true;
-
-    Serial.println("MPU6050 Found!");
-
-    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
-    Serial.print("Accelerometer range set to: ");
-    switch (mpu.getAccelerometerRange())
-    {
-    case MPU6050_RANGE_2_G:
-      Serial.println("+-2G");
-      break;
-    case MPU6050_RANGE_4_G:
-      Serial.println("+-4G");
-      break;
-    case MPU6050_RANGE_8_G:
-      Serial.println("+-8G");
-      break;
-    case MPU6050_RANGE_16_G:
-      Serial.println("+-16G");
-      break;
+static void cmdMqttRate(const char *args) {
+    char name[8] = "";
+    unsigned long ms = 0;
+    if (sscanf(args, "%7s %lu", name, &ms) == 2) {
+        MqttManager::Config c = MqttManager::config();
+        for (int i = 0; i < MqttManager::RAW; i++)
+            if (strcasecmp(name, kRateNames[i]) == 0) c.periodMs[i] = ms;
+        MqttManager::save(c);
     }
-    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-    Serial.print("Gyro range set to: ");
-    switch (mpu.getGyroRange())
-    {
-    case MPU6050_RANGE_250_DEG:
-      Serial.println("+- 250 deg/s");
-      break;
-    case MPU6050_RANGE_500_DEG:
-      Serial.println("+- 500 deg/s");
-      break;
-    case MPU6050_RANGE_1000_DEG:
-      Serial.println("+- 1000 deg/s");
-      break;
-    case MPU6050_RANGE_2000_DEG:
-      Serial.println("+- 2000 deg/s");
-      break;
+    showMqtt();
+}
+
+static void showSignalK() {
+    const SignalKManager::Config &c = SignalKManager::config();
+    if (c.host.isEmpty()) {
+        tobe::console.print("SignalK: no server set. SIGNALK <host> [port] sets one.\n");
+        return;
+    }
+    tobe::console.printf("SignalK sending %s: %s:%u, %s\n", c.enabled ? "ON" : "OFF", c.host.c_str(), c.port,
+                         SignalKManager::isConnected() ? "connected" : "not connected");
+}
+
+static void cmdSignalK(const char *args) {
+    char host[64] = "", port[8] = "";
+    if (sscanf(args, "%63s %7s", host, port) >= 1) {
+        SignalKManager::Config c = SignalKManager::config();
+        if (strcasecmp(host, "on") == 0) {
+            c.enabled = true;
+        } else if (strcasecmp(host, "off") == 0) {
+            c.enabled = false;
+        } else {
+            c.host = host;
+            c.enabled = true;
+            if (port[0]) c.port = atoi(port);
+        }
+        SignalKManager::save(c);
+    }
+    showSignalK();
+}
+
+static const tobe::CliCommand kCommands[] = {
+    {"SIGNALK", "[<host> [port] | on | off]", "SignalK: show, set the server, or turn sending on/off", cmdSignalK, 0},
+    {"MQTT", "[<host> [port] [base] | on | off]", "MQTT: show, set the broker, or turn publishing on/off", cmdMqtt, 0},
+    {"MQTTAUTH", "[user password]", "broker login (no arguments: none)", cmdMqttAuth, tobe::CLI_SECRET},
+    {"MQTTRATE", "[gps|imu|mag|env|device <ms>]", "how often each group is published (50-60000 ms)", cmdMqttRate, 0},
+    {"STREAM", "<on|off>", "sensor readings on the serial port", cmdStream, 0},
+    {"SCAN", "", "list the devices on the I2C bus", cmdScan, 0},
+};
+
+static void statusHook() {
+    const Sensors::Readings &r = Sensors::readings;
+    tobe::console.printf("  MPU6050 %s, BMP180 %s, compass %s\n", r.haveImu ? "ok" : "missing",
+                         r.haveBaro ? "ok" : "missing", r.haveCompass ? "ok" : "missing");
+    tobe::console.printf("  GPS: %s (%lu sentences)\n", Sensors::gpsSummary().c_str(), (unsigned long)r.gpsSentences);
+    showMqtt();
+    showSignalK();
+    tobe::console.printf("  stream %s, loop %lu ms\n", s_stream ? "on" : "off", (unsigned long)s_loopMs);
+}
+
+static void checkButton() {
+    static uint32_t downAt = 0;
+    if (digitalRead(kButtonPin) != LOW) {
+        downAt = 0;
+        return;
+    }
+    if (!downAt) {
+        downAt = millis();
+        tobe::logf("button: hold for %u s for setup mode", (unsigned)(kButtonHoldMs / 1000));
+    } else if (millis() - downAt >= kButtonHoldMs) {
+        tobe::wifi::requestSetupMode();
+        tobe::restart();
+    }
+}
+
+// This board is normally reached over WiFi only. If the saved network was not there at boot (a router still starting)
+// it made its own one instead, and would stay like that: restart to try again, unless somebody is using it.
+static void retryWifi() {
+    if (tobe::wifi::mode() == tobe::wifi::Mode::AP && tobe::wifi::hasSaved() && millis() > kRejoinMs &&
+        WiFi.softAPgetStationNum() == 0 && !tobe::cli.quiet()) {
+        tobe::logf("wifi: trying the saved network again");
+        tobe::restart();
+    }
+}
+
+void setup() {
+    tobe::console.begin(115200);
+    delay(1000);
+    tobe::logf("%s booted", tobe::titleWithVersion().c_str());
+
+    pinMode(kButtonPin, INPUT);
+    Wire.begin(kSdaPin, kSclPin, 400000);  // all three sensors are good for 400 kHz
+
+    migrateWifiSettings();
+    tobe::wifi::Config wcfg;
+    wcfg.nvsNamespace = kNvsNamespace;
+    wcfg.onWait = [] { tobe::cli.tick(); };
+    tobe::wifi::configure(wcfg);
+
+    tobe::cli.begin("SENSE> ", kCommands, sizeof(kCommands) / sizeof(kCommands[0]));
+    tobe::cli.setStatusHook(statusHook);
+
+    if (tobe::web::setupRequested()) {
+        tobe::web::runSetupMode();  // never returns
     }
 
-    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
-    Serial.print("Filter bandwidth set to: ");
-    switch (mpu.getFilterBandwidth())
-    {
-    case MPU6050_BAND_260_HZ:
-      Serial.println("260 Hz");
-      break;
-    case MPU6050_BAND_184_HZ:
-      Serial.println("184 Hz");
-      break;
-    case MPU6050_BAND_94_HZ:
-      Serial.println("94 Hz");
-      break;
-    case MPU6050_BAND_44_HZ:
-      Serial.println("44 Hz");
-      break;
-    case MPU6050_BAND_21_HZ:
-      Serial.println("21 Hz");
-      break;
-    case MPU6050_BAND_10_HZ:
-      Serial.println("10 Hz");
-      break;
-    case MPU6050_BAND_5_HZ:
-      Serial.println("5 Hz");
-      break;
+    Sensors::begin();
+    MqttManager::begin();
+    SignalKManager::begin();
+    tobe::wifi::begin();  // join, or make the setup network
+    WebConfig::begin();
+}
+
+void loop() {
+    const uint32_t start = millis();
+
+    tobe::cli.tick();
+    checkButton();
+    WebConfig::handleClient();
+    retryWifi();
+    Sensors::poll(s_stream && !tobe::cli.quiet());
+    MqttManager::tick();
+    SignalKManager::tick();
+
+    static bool bootCheckDone = false;
+    if (!bootCheckDone && tobe::wifi::connected() && millis() > kBootCheckDelayMs) {
+        bootCheckDone = true;
+        tobe::ota::check();  // logged only; the web page or UPDATE installs it
     }
 
-    Serial.println("");
-    delay(100);
-  }
-
-  /* work around to get the MPU to turn off master mode because hmc wont init otherwise*/
-  Wire.beginTransmission(0x68); // MPU6050 address
-  Wire.write(0x6A);             // USER_CTRL
-  Wire.write(0x00);             // Disable master mode
-  Wire.endTransmission();
-  Wire.beginTransmission(0x68);
-  Wire.write(0x37); // INT_PIN_CFG
-  Wire.write(0x02); // Enable bypass
-  Wire.endTransmission();
+    s_loopMs = millis() - start;
 }
-
-void MPU6050_loop()
-{
-
-  /* Get new sensor events with the readings */
-  sensors_event_t a, g, temp;
-  mpu.getEvent(&a, &g, &temp);
-
-  /* Print out the values */
-  Serial.print("MPU:AX:");
-  Serial.print(a.acceleration.x);
-  Serial.print(",AY:");
-  Serial.print(a.acceleration.y);
-  Serial.print(",AZ:");
-  Serial.print(a.acceleration.z);
-  Serial.print(",");
-
-  Serial.print("RX:");
-  Serial.print(g.gyro.x);
-  Serial.print(",RY:");
-  Serial.print(g.gyro.y);
-  Serial.print(",RZ:");
-  Serial.print(g.gyro.z);
-  Serial.print(",");
-
-  Serial.print("T:");
-  Serial.print(temp.temperature);
-
-  Serial.println("");
-}
-
-/* End of MPU6050 Code*/
-
-/* Start of GPS Code */
-#define MSG_BUFFER_SIZE (256)
-char msg[MSG_BUFFER_SIZE];
-
-String receivedMessage = "";
-
-void GPS_setup(void)
-{
-  // lets set the serial speed up to 115200, we do this as multiple rates, just to make sure
-  Serial.println("Begin GPS init");
-  Serial1.begin(9600, SERIAL_8N1, 20, 21);
-  Serial1.print("\r\n");
-  Serial1.print("\r\n");
-  Serial1.print("$PQBAUD,W,115200*43\r\n");
-  Serial1.print("\r\n");
-  Serial1.print("\r\n");
-
-  Serial1.begin(38400, SERIAL_8N1, 20, 21);
-  Serial1.print("\r\n");
-  Serial1.print("\r\n");
-  Serial1.print("$PQBAUD,W,115200*43\r\n");
-  Serial1.print("\r\n");
-  Serial1.print("\r\n");
-
-  Serial1.begin(115200, SERIAL_8N1, 20, 21);
-
-  // set output of all sentences
-  Serial1.print("\r\n");
-  Serial1.print("\r\n");
-  Serial1.print("$PMTK314,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,1,0*2D\r\n");
-  Serial1.print("\r\n");
-  Serial1.print("\r\n");
-  Serial.println("End GPS init");
-}
-
-void GPS_loop(void)
-{
-  if (Serial1.available())
-  {
-    while (Serial1.available())
-    {
-      char incomingChar = Serial1.read(); // Read each character from the buffer
-
-      if (incomingChar == '\n')
-      { // Check if the user pressed Enter (new line character)
-
-        // Clear the message buffer for the next input
-        snprintf(msg, MSG_BUFFER_SIZE, "%s", receivedMessage.c_str());
-        // client.publish("outTopic", msg);
-        Serial.printf("GPS:%s\n", msg);
-        receivedMessage = "";
-      }
-      else
-      {
-        // Append the character to the message string
-        receivedMessage += incomingChar;
-      }
-    }
-  }
-}
-/* End of GPS Code*/
-
-void setup(void)
-{
-  Serial.begin(115200);
-  delay(6000);
-  Wire.begin(8, 9);
-
-  CONFIG_setup();
-
-  WIFI_setup();
-
-  U8G2_setup();
-
-  GPS_setup();
-  BMP085_setup();
-  MPU6050_setup();
-  QMC5883_setup();
-  Serial.println("Setup finished");
-}
-
-unsigned long tm, lm;
-
-void loop(void)
-{
-  U8G2_loop();
-
-  CONFIG_loop();
-
-  GPS_loop();
-  QMC5883_loop();
-  BMP085_loop();
-  MPU6050_loop();
-
-
-  // lets get an idea about loop delay, in testing with all sensors, this is taking about 138ms per cycle
-  tm = micros();
-  Serial.printf("TMS:%lu, %lu\n", tm - lm, tm);
-  lm = tm;
-}
-#endif
